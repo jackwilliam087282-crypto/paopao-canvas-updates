@@ -94,7 +94,7 @@ jobs:
               const get=(a,out,limit)=>{
                   assert(a&&a.state==="uploaded"&&a.size>0&&a.size<=limit&&Number.isSafeInteger(a.id));
                   const fd=fs.openSync(out,"wx");
-                  try{execFileSync("gh",["api","repos/"+repo+"/releases/assets/"+a.id,"-H","Accept: application/octet-stream"],{stdio:["ignore",fd,"inherit"]});}
+                  try{execFileSync("gh",["api","repos/"+repo+"/releases/assets/"+a.id,"-H","Accept: application/octet-stream","--allow-escape-sequences"],{stdio:["ignore",fd,"inherit"]});}
                   finally{fs.closeSync(fd);}
                   assert.equal(fs.statSync(out).size,a.size);
                   const digest=execFileSync("sha256sum",[out],{encoding:"utf8"}).split(" ")[0];
