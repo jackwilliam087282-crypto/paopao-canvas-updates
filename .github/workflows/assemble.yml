@@ -1,0 +1,136 @@
+name: Assemble signed Windows installer
+run-name: assemble-${{ inputs.draft }}-${{ inputs.patch_sha }}
+on:
+  workflow_dispatch:
+    inputs:
+      draft: {required: true, type: string}
+      base: {required: true, type: string}
+      target: {required: true, type: string}
+      patch_sha: {required: true, type: string}
+permissions:
+  contents: write
+concurrency:
+  group: assemble-${{ inputs.draft }}
+  cancel-in-progress: false
+jobs:
+  assemble:
+    if: github.repository == 'jackwilliam087282-crypto/paopao-canvas-updates' && github.event.repository.private == false && github.ref == 'refs/heads/main' && github.actor == github.repository_owner
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - name: Verify signatures, reconstruct and stage
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BASE: ${{ inputs.base }}
+          TARGET: ${{ inputs.target }}
+          DRAFT: ${{ inputs.draft }}
+          PATCH_SHA: ${{ inputs.patch_sha }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$(mktemp -d)"
+          cat > rebuild.cjs <<'NODE'
+          "use strict";
+          // Runs only on a standard public GitHub runner. Neither installer is executed.
+          const fs = require("node:fs");
+          const {execFileSync} = require("node:child_process");
+          const crypto = require("node:crypto");
+          const assert = require("node:assert/strict");
+          const repo = "jackwilliam087282-crypto/paopao-canvas-updates";
+          const key = "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEA7jAXBR0ck0XH6rz0jWdWdc5n2WsU0tEjUxhs1TwHfxw=\n-----END PUBLIC KEY-----\n";
+          const patch = "permanent.delta";
+          const installer = v=>"PaopaoCanvas-permanent-"+v+"-x64.exe";
+          const sha = data=>crypto.createHash("sha256").update(data).digest("hex");
+          function signed(name,version) {
+              const {payload:p,signature}=JSON.parse(fs.readFileSync(name));
+              assert(crypto.verify(null,Buffer.from(JSON.stringify(p)),key,Buffer.from(signature,"base64")));
+              assert(p.type==="paopao-win-x64" && p.edition==="permanent" && p.version===version);
+              assert(Number.isSafeInteger(p.bytes)&&p.bytes>0&&p.bytes<2**31);
+              assert(/^[a-f0-9]{64}$/.test(p.sha256)&&/^[a-f0-9]{64}$/.test(p.mapHash));
+              return p;
+          }
+          function rebuild(old,target,delta,output) {
+              assert.equal(fs.statSync(old.file).size,old.bytes);
+              const header=delta.indexOf(10);
+              assert(header>0&&header<4*1024*1024);
+              const plan=JSON.parse(delta.subarray(0,header));
+              assert(plan.format===1 && plan.base===old.sha256 && plan.target===target.sha256 && Array.isArray(plan.ops));
+              const src=fs.openSync(old.file,"r"), dst=fs.openSync(output,"wx");
+              const buf=Buffer.alloc(1024*1024), digest=crypto.createHash("sha256");
+              let written=0,ptr=header+1;
+              try {
+                  for(const [kind,start,len] of plan.ops) {
+                      assert((kind===0||kind===1)&&Number.isSafeInteger(len)&&len>0&&Number.isSafeInteger(start)&&start>=0);
+                      assert(written+len<=target.bytes);
+                      assert(kind===0?start+len<=old.bytes:start===written&&ptr+len<=delta.length);
+                      for(let i=0;i<len;) {
+                          const n=Math.min(len-i,buf.length);
+                          if(kind===0)assert.equal(fs.readSync(src,buf,0,n,start+i),n);
+                          else {delta.copy(buf,0,ptr,ptr+n);ptr+=n;}
+                          assert.equal(fs.writeSync(dst,buf,0,n),n);
+                          digest.update(buf.subarray(0,n)); i+=n;written+=n;
+                      }
+                  }
+                  assert.equal(ptr,delta.length);assert.equal(written,target.bytes);
+                  assert.equal(digest.digest("hex"),target.sha256);
+              } finally {fs.closeSync(dst);fs.closeSync(src);}
+          }
+          function run() {
+              const {BASE,TARGET,DRAFT,PATCH_SHA}=process.env;
+              assert.equal(process.env.GITHUB_REPOSITORY,repo);
+              for(const v of [BASE,TARGET])assert(/^(0|[1-9]\d{0,7})\.(0|[1-9]\d{0,7})\.[0-5]$/.test(v));
+              assert(/^[1-9]\d{0,14}$/.test(DRAFT)&&/^[0-9a-f]{64}$/.test(PATCH_SHA));
+              const gh=(...args)=>execFileSync("gh",args,{encoding:"utf8",maxBuffer:12*1024*1024}).trim();
+              const api=p=>JSON.parse(gh("api","repos/"+repo+"/"+p));
+              assert.equal(JSON.parse(gh("api","repos/"+repo)).visibility,"public");
+              const draft=()=>api("releases/"+DRAFT);
+              const release=draft(), tag=release.tag_name;
+              assert(release.draft && (tag==="v"+TARGET || /^qa-delta-[0-9a-f]{16}$/.test(tag)));
+              const source=api("releases/tags/v"+BASE);
+              assert(!source.draft&&!source.prerelease&&source.tag_name==="v"+BASE);
+              const assets=id=>JSON.parse(gh("api","repos/"+repo+"/releases/"+id+"/assets?per_page=100","--paginate","--slurp")).flat();
+              const before=assets(source.id), staged=assets(DRAFT);
+              const previous=installer(BASE), name=installer(TARGET);
+              const get=(a,out,limit)=>{
+                  assert(a&&a.state==="uploaded"&&a.size>0&&a.size<=limit&&Number.isSafeInteger(a.id));
+                  const fd=fs.openSync(out,"wx");
+                  try{execFileSync("gh",["api","repos/"+repo+"/releases/assets/"+a.id,"-H","Accept: application/octet-stream"],{stdio:["ignore",fd,"inherit"]});}
+                  finally{fs.closeSync(fd);}
+                  assert.equal(fs.statSync(out).size,a.size);
+                  const digest=execFileSync("sha256sum",[out],{encoding:"utf8"}).split(" ")[0];
+                  assert.equal("sha256:"+digest,a.digest);
+                  return digest;
+              };
+              const from=(items,n)=>items.find(a=>a.name===n);
+              get(from(before,"permanent.json"),"base.json",32768);
+              get(from(staged,"permanent.json"),"permanent.json",32768);
+              const old=signed("base.json",BASE), target=signed("permanent.json",TARGET);
+              assert.equal(get(from(staged,patch),patch,512*1024*1024),PATCH_SHA);
+              assert.equal(get(from(before,previous),previous,old.bytes),old.sha256);
+              assert.equal(get(from(staged,name+".blockmap"),name+".blockmap",12*1024*1024),target.mapHash);
+              assert.equal(from(staged,name+".json").digest,from(staged,"permanent.json").digest);
+              assert.equal(from(staged,name+".sha256.txt").digest,"sha256:"+sha(target.sha256+"  "+name+"\r\n"));
+              rebuild({...old,file:previous},target,fs.readFileSync(patch),name);
+              console.log("Verified installer",TARGET,target.bytes,target.sha256);
+              const copy=[];
+              for(const a of before) {
+                  if(!/^PaopaoCanvas-permanent-\d+\.\d+\.[0-5]-x64\.exe\.(json|blockmap)$/.test(a.name))continue;
+                  const existing=from(staged,a.name);
+                  if(existing){assert.equal(existing.digest,a.digest);continue;}
+                  get(a,a.name,12*1024*1024);
+                  copy.push(a.name);
+              }
+              const check=()=>{const d=draft();assert(d.draft&&d.tag_name===tag);};
+              check();
+              if(copy.length)gh("release","upload",tag,"-R",repo,...copy);
+              check();
+              if(!from(staged,name))gh("release","upload",tag,"-R",repo,name);
+              const final=assets(DRAFT), exe=from(final,name);
+              assert(exe.state==="uploaded"&&exe.size===target.bytes&&exe.digest==="sha256:"+target.sha256);
+              for(const file of copy)assert.equal(from(final,file).digest,from(before,file).digest);
+              console.log("Draft verified. Awaiting local integrity checks.",copy.length,"indexes copied");
+          }
+          if(require.main===module)run();
+          module.exports={rebuild,signed};
+          NODE
+          node rebuild.cjs
